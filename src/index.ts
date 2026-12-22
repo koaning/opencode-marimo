@@ -8,16 +8,18 @@ const MISSING = new Set(["Session.NotFoundError", "SessionNotFoundError"])
 
 const instructions = (b: View) => {
   const url = `http://localhost:${b.port}`
+  const pair = `${b.cli} pair`
   return [
     `${MARKER} ${b.notebook}, served at ${url} (currently ${b.status}).`,
     `When the user talks about "the notebook" or asks you to work in marimo, pair with this server only.`,
-    `Do not run discover-servers.sh or look for other marimo servers: other servers on this machine belong to other work.`,
-    `Use the marimo-pair skill's execute-code.sh with --url ${url}/. MARIMO_TOKEN is added to the environment automatically`,
-    `for shell commands that mention ${url}, so --token is optional.`,
-    `The notebook runs with --watch (edits to the file reload) and --sandbox (dependencies live in its PEP 723 header).`,
+    ...(b.cli === "marimo" ? [] : [`Use \`${b.cli}\` for all marimo CLI commands.`]),
+    `Do not run \`marimo pair list\` without \`--url ${url}\`, start another \`marimo edit\`, or look for other marimo servers: other servers on this machine belong to other work.`,
+    `Use \`${pair} execute --url ${url} --code '...'\` (or \`--file - <<'PY'\`) to inspect live state and edit or run cells through Code Mode (\`marimo._code_mode\`); run \`${pair} --help\` if you need CLI or Code Mode usage.`,
+    `This server hosts only this notebook, so \`--url ${url}\` selects it without \`--notebook\`, and \`MARIMO_TOKEN\` is added to the environment automatically for shell commands that mention ${url} (no \`--token\` needed).`,
+    `Edit cells and packages through Code Mode rather than editing the .py file directly; the notebook runs with --watch and --sandbox (dependencies live in its PEP 723 header).`,
     b.status === "running"
-      ? `marimo-pair needs the notebook open in an editor; the user has it in OpenCode's side pane.`
-      : `It is not running right now: ask the user to start it from the marimo pill above the message box.`,
+      ? `Pairing needs the notebook open in an editor; the user has it in OpenCode's side pane.`
+      : `It is not running right now: ask the user to start it from the marimo menu in the session header.`,
     ...(b.studio
       ? [
           `The notebook runs with marimo-studio, which turns named notebook results into views (pages, slides, papers)`,
@@ -47,10 +49,10 @@ export default Plugin.define({
     const unsubscribe = manager.subscribe((state) => void rpc.events.emit("changed", state).catch(() => undefined))
 
     // Tell the agent which notebook is this session's, every request, so it never has to guess.
-    await ctx.session.hook("context", (input) => {
-      const binding = manager.view(input.sessionID)
+    await ctx.session.hook("context", async (input) => {
+      const binding = await manager.view(input.sessionID)
       if (!binding) return
-      // Every project's instance sees the hook; the first one to answer is enough.
+      // Every project's instance sees the hook; check after awaiting so only the first one pushes.
       if (input.system.some((part) => part.type === "text" && part.text.startsWith(MARKER))) return
       input.system.push({ type: "text", text: instructions(binding) })
     })

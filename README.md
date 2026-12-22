@@ -16,23 +16,22 @@ individual sessions, so you can rest easy that only one agent is working on a no
 ## Install
 
 Requires OpenCode Desktop 2.2.5+ and [uv](https://docs.astral.sh/uv/). [marimo](https://docs.marimo.io/getting_started/installation/)
-is used when it's installed; otherwise notebooks run through `uvx marimo`.
+0.26+ is used when it's installed; otherwise notebooks run through `uvx marimo@latest`.
 
-Install the marimo-pair skill so the agent can pair with the notebook:
-
-```sh
-npx skills add marimo-team/marimo-pair
-```
-
-Add the plugin to `~/.config/opencode/opencode.json` and restart OpenCode Desktop:
+Add the plugin and the [marimo-pair](https://github.com/marimo-team/marimo-pair) skill catalog to
+`~/.config/opencode/opencode.json` and restart OpenCode Desktop:
 
 ```jsonc
 {
-  "plugins": [{ "package": "opencode-marimo", "options": { "command": "marimo" } }],
+  "plugins": [{ "package": "opencode-marimo" }],
+  "skills": ["https://raw.githubusercontent.com/marimo-team/marimo-pair/main/skills/"],
 }
 ```
 
-`command` is optional: an absolute path to marimo if it isn't on a standard path.
+(Instead of `"skills"`, you can also install the skill locally with `npx skills add marimo-team/marimo-pair`.)
+
+Pass `"options": { "command": "/path/to/marimo" }` if you want a specific marimo 0.26+ binary that isn't on a standard
+path.
 
 To run from a checkout instead, `bun install && bun run build` in the repo and point `"package"` at its path.
 
@@ -44,8 +43,8 @@ places:
 
 - **This machine**, as above: Desktop loads the plugin's interface from here.
 - **The remote machine**: copy the plugin there (`rsync -a --exclude node_modules ./ host:opencode-marimo/`), add it
-  to that machine's `~/.config/opencode/opencode.json`, and make sure it has uv. Copy the marimo-pair skill too
-  (`~/.agents/skills/marimo-pair`), so the agent there can pair. The server picks up the config change on its own.
+  and the `"skills"` URL above to that machine's `~/.config/opencode/opencode.json` (or copy
+  `~/.agents/skills/marimo-pair`), and make sure it has uv. The server picks up the config change on its own.
 
 Each server keeps its own notebooks and settings in `~/.local/state/opencode-marimo/state.json` on its machine.
 

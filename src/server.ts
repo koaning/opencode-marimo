@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process"
+import { execFile, spawn, type ChildProcess } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { readdir, readFile, writeFile } from "node:fs/promises"
@@ -36,6 +36,8 @@ export interface View {
   readonly token: string
   readonly status: Status
   readonly studio: string | null
+  /** Shell command prefix the agent runs `pair …` with (0.26+ when uvx is available). */
+  readonly cli: string
 }
 
 // The state file is private to the user (0600) because it holds the notebooks' access tokens.
@@ -84,6 +86,95 @@ const onPath = (name: string) =>
 
 const IDLE_MINUTES = 30
 const REAP_EVERY = 60_000
+// marimo-pair 0.1+ uses `marimo pair` (`list`, `execute`), which landed in its current form in marimo 0.26.
+const MIN_PAIR: readonly [number, number] = [0, 26]
+const VERSION = /(\d+)\.(\d+)(?:\.\d+)?/
+
+interface Launcher {
+  readonly edit: readonly string[]
+  readonly cli: string
+}
+
+interface ParsedVersion {
+  readonly major: number
+  readonly minor: number
+  readonly text: string
+}
+
+const shellQuote = (arg: string) => (/^[A-Za-z0-9_./:@=-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`)
+
+const marimoVersion = (file: string) =>
+  new Promise<ParsedVersion | undefined>((done) => {
+    execFile(
+      file,
+      ["--version"],
+      { env: { ...process.env, PATH: searchPath() }, timeout: 5000 },
+      (error, stdout, stderr) => {
+        if (error) return done(undefined)
+        const match = VERSION.exec(`${stdout}\n${stderr}`)
+        done(match ? { major: Number(match[1]), minor: Number(match[2]), text: match[0] } : undefined)
+      },
+    )
+  })
+
+const atLeast = (version: ParsedVersion | undefined, [major, minor]: readonly [number, number]) =>
+  !!version && (version.major > major || (version.major === major && version.minor >= minor))
+
+async function resolveLauncher(configured: unknown): Promise<Launcher> {
+  const custom = typeof configured === "string" ? configured.trim() : ""
+  // An explicit path wins for starting notebooks; a bare "marimo" (from older configs) follows the PATH check below.
+  if (custom && custom !== "marimo") {
+    const version = await marimoVersion(custom)
+    const quoted = shellQuote(custom)
+    if (atLeast(version, MIN_PAIR) || !onPath("uvx")) {
+      if (version && !atLeast(version, MIN_PAIR)) {
+        console.warn("[opencode-marimo] configured marimo is older than 0.26; marimo-pair needs 0.26+", {
+          command: custom,
+          version: version.text,
+        })
+      }
+      return { edit: [custom], cli: quoted }
+    }
+    console.warn("[opencode-marimo] configured marimo is older than 0.26; agent will pair via uvx marimo@latest", {
+      command: custom,
+      version: version?.text ?? "unknown",
+    })
+    return { edit: [custom], cli: "uvx marimo@latest" }
+  }
+
+  if (onPath("marimo")) {
+    const version = await marimoVersion("marimo")
+    if (atLeast(version, MIN_PAIR)) return { edit: ["marimo"], cli: "marimo" }
+    if (!onPath("uvx")) {
+      console.warn("[opencode-marimo] marimo on PATH is older than 0.26 and uvx is not installed", {
+        version: version?.text ?? "unknown",
+      })
+      return { edit: ["marimo"], cli: "marimo" }
+    }
+    if (version) {
+      console.info("[opencode-marimo] marimo on PATH is older than 0.26, using uvx marimo@latest", {
+        version: version.text,
+      })
+    }
+  }
+  return { edit: ["uvx", "marimo@latest"], cli: "uvx marimo@latest" }
+}
+
+const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms))
+
+// marimo prints its URL slightly before uvicorn binds the socket; wait until /health answers so the side pane and the
+// pairing prompt don't hit connection refused.
+async function waitHealthy(port: number, proc: ChildProcess, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline && proc.exitCode === null && !proc.killed) {
+    const ok = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) }).then(
+      (res) => res.ok,
+      () => false,
+    )
+    if (ok) return
+    await sleep(50)
+  }
+}
 
 // `studio: true` or a requirement such as "marimo-studio==0.4.2", and `idle` minutes, in opencode.json, until the user
 // changes them in Settings.
@@ -167,9 +258,8 @@ function load(options: Record<string, unknown>) {
 }
 
 function createManager(options: Record<string, unknown>) {
-  // marimo itself when it is installed, else uv runs it (a fresh machine often has uv but not marimo).
-  const command =
-    typeof options.command === "string" ? [options.command] : onPath("marimo") ? ["marimo"] : ["uvx", "marimo"]
+  // marimo 0.26+ when it is installed, else uv runs the latest (older PATH installs lack `marimo pair` 0.26).
+  const launcher = resolveLauncher(options.command)
   let { bindings, settings } = load(options)
   const running = new Map<string, Running>()
   const listeners = new Set<(state: typeof State.Type) => void>()
@@ -266,9 +356,22 @@ function createManager(options: Record<string, unknown>) {
     notebooks: findNotebooks,
 
     /** The session's notebook, for the agent's context and marimo-pair's token. */
-    view: (id: string): View | undefined => {
+    view: async (id: string): Promise<View | undefined> => {
       const b = bindings[id]
-      return b && { notebook: b.notebook, port: b.port, token: b.token, status: statusOf(id), studio: studioOf(id) }
+      if (!b) return undefined
+      const { cli } = await launcher
+      // Re-read after awaiting in case the session was unbound meanwhile.
+      const current = bindings[id]
+      return (
+        current && {
+          notebook: current.notebook,
+          port: current.port,
+          token: current.token,
+          status: statusOf(id),
+          studio: studioOf(id),
+          cli,
+        }
+      )
     },
     /** The token of the notebook a shell command talks to, by its port. */
     tokenFor: (command: string) =>
@@ -312,9 +415,19 @@ function createManager(options: Record<string, unknown>) {
 
       let binding = bindings[id]
       if (!binding) throw new Error("this session has no notebook yet")
+      const [{ edit: command }, free] = await Promise.all([launcher, portFree(binding.port)])
+      const concurrent = running.get(id)
+      if (concurrent) return concurrent.ready
+      // Re-read in case the session was rebound or unbound while resolving.
+      binding = bindings[id]
+      if (!binding) throw new Error("this session has no notebook yet")
       // The session keeps its port; only move it if another program took it meanwhile.
-      if (!(await portFree(binding.port))) {
+      if (!free) {
         const port = await allocatePort(id)
+        const afterAlloc = running.get(id)
+        if (afterAlloc) return afterAlloc.ready
+        binding = bindings[id]
+        if (!binding) throw new Error("this session has no notebook yet")
         console.warn("[opencode-marimo] marimo port taken, moving session", { id, from: binding.port, to: port })
         binding = { ...binding, port }
         save(id, binding)
@@ -342,12 +455,19 @@ function createManager(options: Record<string, unknown>) {
       })
       proc.stdin?.end(binding.token)
 
+      const port = binding.port
       const url = urlOf(binding)
       const ready = new Promise<string>((done, fail) => {
         let output = ""
+        let matched = false
         const onData = (chunk: Buffer) => {
           output += chunk.toString().replace(ANSI, "")
-          if (READY.test(output)) done(url)
+          if (!matched && READY.test(output)) {
+            matched = true
+            void waitHealthy(port, proc).then(() => {
+              if (proc.exitCode === null && !proc.killed) done(url)
+            })
+          }
         }
         proc.stdout?.on("data", onData)
         proc.stderr?.on("data", onData)

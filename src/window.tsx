@@ -205,20 +205,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     return true;
   };
 
-  // Sends the pairing prompt (same shape as molab's) as a real message, with the marimo-pair skill attached, so the
-  // agent connects right away and confirms with a toast inside marimo.
+  // Sends the pairing prompt as a real message, with the marimo-pair skill attached, so the agent connects right away
+  // and confirms with a toast inside marimo. Authentication comes from the server part's MARIMO_TOKEN shell hook.
   const connect = async (session: MountedSession, url: string) => {
-    const parsed = new URL(url);
-    const params = {
-      url: `${parsed.origin}/`,
-      token: parsed.searchParams.get("access_token") ?? "",
-    };
+    const origin = new URL(url).origin;
     const prompt = session.server.client.session.prompt;
-    // Fill the placeholders ourselves: the template repeats {{url}}.
-    const text = ctx
-      .t("connect.text")
-      .replaceAll("{{url}}", params.url)
-      .replaceAll("{{token}}", params.token);
+    // Fill the placeholder ourselves: the template repeats {{url}}.
+    const text = ctx.t("connect.text").replaceAll("{{url}}", origin);
     const input = { sessionID: session.id, text, metadata: { plugin: ctx.id } };
     // Skill ids are branded strings in the client types; "marimo-pair" is the skill's id.
     const skills = [{ id: "marimo-pair" }] as unknown as Parameters<
